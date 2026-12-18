@@ -22,7 +22,9 @@ The first run installs the libraries it needs (numpy, Pillow, SciPy). Cleaned
 copies are saved next to the originals as `name (clean).jpg`. The originals are
 never changed. Files already ending in `(clean)` are skipped when you drop a folder.
 
-Supported formats: JPG, PNG, TIFF, BMP, WebP.
+Supported formats: JPG, PNG, TIFF, BMP, WebP. Very large scans are fine: a
+300-megapixel scan (8960 × 33376) takes about half a minute. Cleaned JPGs
+keep the original's compression settings, so they come out about the same size.
 
 ## Command line
 
@@ -35,12 +37,15 @@ python scan_streak_remover.py FILE_OR_FOLDER [...] [options]
 | `--thin-only` | Remove only the thin lines, leave the wider bands |
 | `--horizontal` | The streaks run left to right instead of top to bottom |
 | `--strength 0.8` | Remove only part of each streak (default 1.0) |
-| `--quality 95` | JPEG/WebP quality of the saved copy (default 95) |
+| `--quality 95` | JPEG/WebP quality of the saved copy (default: JPGs keep the original's compression) |
 | `--auto-rotate` | Apply the photo's EXIF rotation before cleaning |
 
 ## How it works
 
 For each colour channel:
+
+All sizes below are for a scan 1100 pixels wide and are scaled up for
+bigger scans, so the same page scanned at any resolution is handled alike.
 
 1. Every 16 rows are reduced to their per-column median. This shrinks the work
    and averages away anything that doesn't run down the page.

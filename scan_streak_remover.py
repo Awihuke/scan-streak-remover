@@ -11,42 +11,55 @@ Cleaned copies are saved next to the originals as "name (clean).ext".
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
 from scipy.ndimage import median_filter, uniform_filter1d
 
+# Scans from a portable scanner are routinely 100-300+ megapixels, far past
+# Pillow's "decompression bomb" guard. These are the user's own files.
+Image.MAX_IMAGE_PIXELS = None
+
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 SUFFIX = " (clean)"
-BLOCK = 16  # rows grouped together when measuring the streaks
+
+# The filter sizes below were tuned on a scan 1100 pixels wide. Bigger scans
+# get every size multiplied up, so a page scanned at any resolution is
+# treated the same way.
+REF_WIDTH = 1100
+BLOCK = 16        # rows grouped together when measuring the streaks
+THIN_WIN = 9      # how narrow a "thin line" is (pixels across)
+THIN_RUN = 7      # how many blocks down the page a thin line must persist
+WIDE_WIN = 121    # how narrow a "wide band" is
+CHUNK_PIXELS = 8_000_000  # rows are processed in strips of about this size
 
 
-def _block_medians(ch):
-    """Median of every BLOCK rows, per column. Shrinks the work a lot and
-    averages away texture that is not a straight line down the page."""
+def _odd(n):
+    n = int(round(n))
+    return n if n % 2 else n + 1
+
+
+def _block_medians(ch, block):
+    """Median of every `block` rows, per column. Shrinks the work a lot and
+    averages away texture that isn't a straight line down the page."""
     h, w = ch.shape
-    nb = max(1, h // BLOCK)
-    used = min(h, nb * BLOCK)
-    return np.median(ch[:used].reshape(nb, -1, w), axis=1)
-
-
-def _upsample(p, h):
-    """Stretch the block-level pattern back to full height (linear)."""
-    nb = p.shape[0]
-    if nb == 1:
-        return np.repeat(p, h, axis=0)
-    centers = (np.arange(nb) + 0.5) * BLOCK
-    rows = np.arange(h)
-    idx = np.clip(np.searchsorted(centers, rows) - 1, 0, nb - 2)
-    t = np.clip((rows - centers[idx]) / BLOCK, 0, 1)[:, None]
-    return p[idx] * (1 - t) + p[idx + 1] * t
+    block = min(block, h)
+    nb = h // block  # a few leftover rows at the bottom use the last block
+    out = np.empty((nb, w), np.float32)
+    step = max(1, CHUNK_PIXELS // (block * w))
+    for i in range(0, nb, step):
+        j = min(nb, i + step)
+        rows = np.ascontiguousarray(ch[i * block:j * block])
+        out[i:j] = np.median(rows.reshape(j - i, block, w), axis=1)
+    return out
 
 
 def _pattern(B, hwin, vblocks, vsmooth):
-    """Find what is narrower than `hwin` columns and persists for about
-    `vblocks` blocks down the page."""
-    hwin = max(3, min(hwin, B.shape[1] | 1))
+    """What is narrower than `hwin` columns and persists for about `vblocks`
+    blocks down the page."""
+    hwin = max(3, min(_odd(hwin), B.shape[1] | 1))
     vblocks = max(1, min(vblocks, B.shape[0]))
     hp = B - median_filter(B, size=(1, hwin), mode="reflect")
     s = median_filter(hp, size=(vblocks, 1), mode="reflect")
@@ -55,35 +68,81 @@ def _pattern(B, hwin, vblocks, vsmooth):
     return s
 
 
+def _shrink_cols(B, f):
+    """Average every `f` columns (last group may be shorter)."""
+    if f <= 1:
+        return B
+    w = B.shape[1]
+    pad = (-w) % f
+    if pad:
+        B = np.concatenate([B, np.repeat(B[:, -1:], pad, axis=1)], axis=1)
+    return B.reshape(B.shape[0], -1, f).mean(axis=2)
+
+
+def _grow_cols(S, f, w):
+    """Linear stretch of a column-shrunk pattern back to width `w`."""
+    if f <= 1:
+        return S[:, :w]
+    src = (np.arange(S.shape[1]) + 0.5) * f - 0.5
+    dst = np.arange(w)
+    return np.stack([np.interp(dst, src, row) for row in S]).astype(np.float32)
+
+
+def _find_streaks(ch, wide, scale):
+    """Return the block-level streak pattern (nb x w) for one channel."""
+    block = min(ch.shape[0], max(1, int(round(BLOCK * scale))))
+    B = _block_medians(ch, block)
+    nb, w = B.shape
+    p = _pattern(B, THIN_WIN * scale, THIN_RUN, 1)
+    if wide:
+        f = max(1, int(scale))
+        small = _shrink_cols(B - p, f)
+        p2 = _pattern(small, WIDE_WIN * scale / f, max(19, (nb // 3) | 1), 3)
+        p2 = uniform_filter1d(p2, 5, axis=1)
+        p = p + _grow_cols(p2, f, w)
+    return p.astype(np.float32), block
+
+
+def _apply(ch, p, block, strength):
+    """Subtract the pattern from a uint8 channel in place, strip by strip,
+    stretching it linearly between block centres."""
+    h, w = ch.shape
+    nb = p.shape[0]
+    centers = (np.arange(nb) + 0.5) * block
+    step = max(1, CHUNK_PIXELS // w)
+    for y0 in range(0, h, step):
+        rows = np.arange(y0, min(h, y0 + step))
+        if nb == 1:
+            pat = np.broadcast_to(p[0], (len(rows), w))
+        else:
+            idx = np.clip(np.searchsorted(centers, rows) - 1, 0, nb - 2)
+            t = np.clip((rows - centers[idx]) / block, 0, 1)[:, None].astype(np.float32)
+            pat = p[idx] * (1 - t) + p[idx + 1] * t
+        strip = ch[y0:y0 + len(rows)].astype(np.float32)
+        strip -= strength * pat
+        np.clip(strip, 0, 255, out=strip)
+        ch[y0:y0 + len(rows)] = np.rint(strip)
+
+
 def remove_streaks(img, wide=True, horizontal=False, strength=1.0):
     """Return a cleaned copy of a PIL image."""
     mode = img.mode
-    has_alpha = mode in ("RGBA", "LA")
-    alpha = img.getchannel("A") if has_alpha else None
-    work = img.convert("RGB") if mode not in ("L", "RGB") else img
-    a = np.asarray(work).astype(np.float32)
+    alpha = img.getchannel("A") if mode in ("RGBA", "LA") else None
+    if mode not in ("L", "RGB"):
+        img = img.convert("L" if mode in ("LA", "1", "I;16", "I", "F") else "RGB")
+    a = np.array(img)  # writable copy, cleaned in place
     if a.ndim == 2:
         a = a[:, :, None]
-    if horizontal:
-        a = a.transpose(1, 0, 2)
+    view = a.transpose(1, 0, 2) if horizontal else a
+    scale = max(1.0, view.shape[1] / REF_WIDTH)
 
-    h = a.shape[0]
-    out = np.empty_like(a)
-    for c in range(a.shape[2]):
-        ch = a[:, :, c]
-        B = _block_medians(ch)
-        nb = B.shape[0]
-        p = _pattern(B, 9, 7, 1)  # thin lines
-        if wide:  # wider faint bands
-            p2 = _pattern(B - p, 121, max(19, (nb // 3) | 1), 3)
-            p = p + uniform_filter1d(p2, 5, axis=1)
-        out[:, :, c] = ch - strength * _upsample(p, h)
+    for c in range(view.shape[2]):
+        ch = view[:, :, c]
+        p, block = _find_streaks(ch, wide, scale)
+        _apply(ch, p, block, strength)
 
-    if horizontal:
-        out = out.transpose(1, 0, 2)
-    out = np.clip(out, 0, 255).round().astype(np.uint8)
-    result = Image.fromarray(out[:, :, 0] if out.shape[2] == 1 else out)
-    if has_alpha:
+    result = Image.fromarray(a[:, :, 0] if a.shape[2] == 1 else a)
+    if alpha is not None:
         result = result.convert("RGBA" if mode == "RGBA" else "LA")
         result.putalpha(alpha)
     return result
@@ -93,29 +152,49 @@ def output_path(src):
     return src.with_name(src.stem + SUFFIX + src.suffix)
 
 
+def _jpeg_settings(im, quality):
+    """Re-use the original's compression so the cleaned file stays about the
+    same size and quality, unless a quality was asked for."""
+    if quality is not None:
+        return {"quality": quality, "subsampling": 0}
+    kw = {}
+    if getattr(im, "quantization", None):
+        kw["qtables"] = im.quantization
+    try:
+        from PIL import JpegImagePlugin
+        sampling = JpegImagePlugin.get_sampling(im)
+        if sampling >= 0:
+            kw["subsampling"] = sampling
+    except Exception:
+        pass
+    return kw or {"quality": 95}
+
+
 def process_file(src, args):
     dst = output_path(src)
     with Image.open(src) as im:
-        info = im.info
+        info = dict(im.info)
         exif = im.getexif()
-        orientation_fixed = ImageOps.exif_transpose(im) if args.auto_rotate else im
-        cleaned = remove_streaks(orientation_fixed, wide=not args.thin_only,
-                                 horizontal=args.horizontal, strength=args.strength)
-        save_kw = {}
-        if "dpi" in info:
-            save_kw["dpi"] = info["dpi"]
-        if "icc_profile" in info:
-            save_kw["icc_profile"] = info["icc_profile"]
-        if exif and not args.auto_rotate:
-            save_kw["exif"] = exif.tobytes()
         ext = src.suffix.lower()
-        if ext in (".jpg", ".jpeg"):
-            save_kw.update(quality=args.quality, subsampling=0)
-        elif ext in (".tif", ".tiff"):
-            save_kw["compression"] = "tiff_lzw"
-        elif ext == ".webp":
-            save_kw["quality"] = args.quality
-        cleaned.save(dst, **save_kw)
+        is_jpeg = im.format == "JPEG"
+        jpeg_kw = _jpeg_settings(im, args.quality) if is_jpeg else {}
+        source = ImageOps.exif_transpose(im) if args.auto_rotate else im
+        cleaned = remove_streaks(source, wide=not args.thin_only,
+                                 horizontal=args.horizontal, strength=args.strength)
+    save_kw = {}
+    if "dpi" in info:
+        save_kw["dpi"] = info["dpi"]
+    if "icc_profile" in info:
+        save_kw["icc_profile"] = info["icc_profile"]
+    if exif and not args.auto_rotate:
+        save_kw["exif"] = exif.tobytes()
+    if ext in (".jpg", ".jpeg"):
+        save_kw.update(jpeg_kw or {"quality": args.quality or 95})
+    elif ext in (".tif", ".tiff"):
+        save_kw["compression"] = "tiff_lzw"
+    elif ext == ".webp":
+        save_kw["quality"] = args.quality or 95
+    cleaned.save(dst, **save_kw)
     return dst
 
 
@@ -142,7 +221,8 @@ def main():
                     help="streaks run left-right instead of top-bottom")
     ap.add_argument("--strength", type=float, default=1.0,
                     help="how much of the found streak to remove (default 1.0)")
-    ap.add_argument("--quality", type=int, default=95, help="JPEG/WebP quality (default 95)")
+    ap.add_argument("--quality", type=int, default=None,
+                    help="JPEG/WebP quality (default: JPEGs keep the original's compression)")
     ap.add_argument("--auto-rotate", action="store_true",
                     help="apply the EXIF rotation before cleaning")
     args = ap.parse_args()
@@ -154,9 +234,13 @@ def main():
     failed = 0
     for i, f in enumerate(files, 1):
         print(f"[{i}/{len(files)}] {f.name}", end=" ... ", flush=True)
+        t = time.time()
         try:
             dst = process_file(f, args)
-            print(f"saved {dst.name}")
+            print(f"saved {dst.name} ({time.time() - t:.0f}s)")
+        except MemoryError:
+            failed += 1
+            print("FAILED: not enough memory for an image this big")
         except Exception as e:  # keep going with the rest
             failed += 1
             print(f"FAILED: {e}")
