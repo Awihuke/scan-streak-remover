@@ -10,6 +10,7 @@ Cleaned copies are saved next to the originals as "name (clean).ext".
 """
 
 import argparse
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -41,7 +42,11 @@ def _odd(n):
     return n if n % 2 else n + 1
 
 
-def _block_medians(ch, block):
+def _noop(frac):
+    pass
+
+
+def _block_medians(ch, block, progress=_noop):
     """Median of every `block` rows, per column. Shrinks the work a lot and
     averages away texture that isn't a straight line down the page."""
     h, w = ch.shape
@@ -53,6 +58,7 @@ def _block_medians(ch, block):
         j = min(nb, i + step)
         rows = np.ascontiguousarray(ch[i * block:j * block])
         out[i:j] = np.median(rows.reshape(j - i, block, w), axis=1)
+        progress(j / nb)
     return out
 
 
@@ -88,22 +94,25 @@ def _grow_cols(S, f, w):
     return np.stack([np.interp(dst, src, row) for row in S]).astype(np.float32)
 
 
-def _find_streaks(ch, wide, scale):
-    """Return the block-level streak pattern (nb x w) for one channel."""
+def _find_streaks(ch, wide, scale, progress=_noop):
+    """Return the block-level streak pattern (nb x w) for one channel.
+    Reports progress from 0 to 1."""
     block = min(ch.shape[0], max(1, int(round(BLOCK * scale))))
-    B = _block_medians(ch, block)
+    B = _block_medians(ch, block, lambda f: progress(0.7 * f))
     nb, w = B.shape
     p = _pattern(B, THIN_WIN * scale, THIN_RUN, 1)
+    progress(0.85)
     if wide:
         f = max(1, int(scale))
         small = _shrink_cols(B - p, f)
         p2 = _pattern(small, WIDE_WIN * scale / f, max(19, (nb // 3) | 1), 3)
         p2 = uniform_filter1d(p2, 5, axis=1)
         p = p + _grow_cols(p2, f, w)
+    progress(1.0)
     return p.astype(np.float32), block
 
 
-def _apply(ch, p, block, strength):
+def _apply(ch, p, block, strength, progress=_noop):
     """Subtract the pattern from a uint8 channel in place, strip by strip,
     stretching it linearly between block centres."""
     h, w = ch.shape
@@ -122,10 +131,12 @@ def _apply(ch, p, block, strength):
         strip -= strength * pat
         np.clip(strip, 0, 255, out=strip)
         ch[y0:y0 + len(rows)] = np.rint(strip)
+        progress(min(h, y0 + step) / h)
 
 
-def remove_streaks(img, wide=True, horizontal=False, strength=1.0):
-    """Return a cleaned copy of a PIL image."""
+def remove_streaks(img, wide=True, horizontal=False, strength=1.0, progress=_noop):
+    """Return a cleaned copy of a PIL image. `progress(fraction)` is called
+    as the work goes on, from 0 to 1."""
     mode = img.mode
     alpha = img.getchannel("A") if mode in ("RGBA", "LA") else None
     if mode not in ("L", "RGB"):
@@ -136,10 +147,14 @@ def remove_streaks(img, wide=True, horizontal=False, strength=1.0):
     view = a.transpose(1, 0, 2) if horizontal else a
     scale = max(1.0, view.shape[1] / REF_WIDTH)
 
-    for c in range(view.shape[2]):
+    n = view.shape[2]
+    for c in range(n):
         ch = view[:, :, c]
-        p, block = _find_streaks(ch, wide, scale)
-        _apply(ch, p, block, strength)
+        # finding the streaks takes about two thirds of the time per channel
+        p, block = _find_streaks(ch, wide, scale,
+                                 lambda f, c=c: progress((c + 0.65 * f) / n))
+        _apply(ch, p, block, strength,
+               lambda f, c=c: progress((c + 0.65 + 0.35 * f) / n))
 
     result = Image.fromarray(a[:, :, 0] if a.shape[2] == 1 else a)
     if alpha is not None:
@@ -170,9 +185,12 @@ def _jpeg_settings(im, quality):
     return kw or {"quality": 95}
 
 
-def process_file(src, args):
+def process_file(src, args, progress=_noop):
     dst = output_path(src)
     with Image.open(src) as im:
+        progress(0.0)
+        im.load()
+        progress(0.04)
         info = dict(im.info)
         exif = im.getexif()
         ext = src.suffix.lower()
@@ -180,7 +198,8 @@ def process_file(src, args):
         jpeg_kw = _jpeg_settings(im, args.quality) if is_jpeg else {}
         source = ImageOps.exif_transpose(im) if args.auto_rotate else im
         cleaned = remove_streaks(source, wide=not args.thin_only,
-                                 horizontal=args.horizontal, strength=args.strength)
+                                 horizontal=args.horizontal, strength=args.strength,
+                                 progress=lambda f: progress(0.04 + 0.92 * f))
     save_kw = {}
     if "dpi" in info:
         save_kw["dpi"] = info["dpi"]
@@ -195,7 +214,58 @@ def process_file(src, args):
     elif ext == ".webp":
         save_kw["quality"] = args.quality or 95
     cleaned.save(dst, **save_kw)
+    progress(1.0)
     return dst
+
+
+class ProgressLine:
+    """One terminal line: "[1/2] name.jpg  [#######-----]  58%  12s",
+    redrawn in place. Prints nothing extra when output isn't a terminal."""
+
+    WIDTH = 28
+
+    def __init__(self, label):
+        self.label = label
+        self.start = time.time()
+        self.last = 0.0
+        self.live = sys.stdout.isatty()
+        try:
+            "\u2588\u2591".encode(sys.stdout.encoding or "ascii")
+            self.full, self.empty = "\u2588", "\u2591"
+        except (UnicodeEncodeError, LookupError):
+            self.full, self.empty = "#", "-"
+        if not self.live:
+            print(label, end=" ... ", flush=True)
+
+    def _write(self, text):
+        cols = shutil.get_terminal_size((80, 20)).columns - 1
+        if len(text) > cols:  # shorten the file name, keep the bar
+            cut = len(text) - cols + 1
+            name = self.label[:max(4, len(self.label) - cut)] + "\u2026"
+            text = name + text[len(self.label):]
+            text = text[:cols]
+        sys.stdout.write("\r" + text.ljust(cols))
+        sys.stdout.flush()
+
+    def __call__(self, frac):
+        if not self.live:
+            return
+        now = time.time()
+        if now - self.last < 0.1 and frac < 1.0:
+            return
+        self.last = now
+        frac = min(1.0, max(0.0, frac))
+        filled = int(round(frac * self.WIDTH))
+        bar = self.full * filled + self.empty * (self.WIDTH - filled)
+        self._write(f"{self.label}  [{bar}] {frac * 100:3.0f}%  {now - self.start:.0f}s")
+
+    def finish(self, message):
+        if self.live:
+            self._write(f"{self.label} ... {message}")
+            sys.stdout.write("\n")
+        else:
+            print(message)
+        sys.stdout.flush()
 
 
 def collect(paths):
@@ -233,17 +303,17 @@ def main():
         return 1
     failed = 0
     for i, f in enumerate(files, 1):
-        print(f"[{i}/{len(files)}] {f.name}", end=" ... ", flush=True)
+        line = ProgressLine(f"[{i}/{len(files)}] {f.name}")
         t = time.time()
         try:
-            dst = process_file(f, args)
-            print(f"saved {dst.name} ({time.time() - t:.0f}s)")
+            dst = process_file(f, args, line)
+            line.finish(f"saved {dst.name} ({time.time() - t:.0f}s)")
         except MemoryError:
             failed += 1
-            print("FAILED: not enough memory for an image this big")
+            line.finish("FAILED: not enough memory for an image this big")
         except Exception as e:  # keep going with the rest
             failed += 1
-            print(f"FAILED: {e}")
+            line.finish(f"FAILED: {e}")
     print(f"\nDone: {len(files) - failed} cleaned" + (f", {failed} failed" if failed else ""))
     return 1 if failed else 0
 
