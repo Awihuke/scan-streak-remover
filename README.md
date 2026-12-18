@@ -42,10 +42,10 @@ python scan_streak_remover.py FILE_OR_FOLDER [...] [options]
 
 ## How it works
 
-For each colour channel:
-
 All sizes below are for a scan 1100 pixels wide and are scaled up for
 bigger scans, so the same page scanned at any resolution is handled alike.
+
+For each colour channel:
 
 1. Every 16 rows are reduced to their per-column median. This shrinks the work
    and averages away anything that doesn't run down the page.
